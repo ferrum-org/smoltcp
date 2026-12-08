@@ -1836,7 +1836,8 @@ impl<'a> Socket<'a> {
             last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
         } else {
             window_start
-        };
+        }
+        .min(window_start + self.rx_buffer.window());
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
 
@@ -3630,6 +3631,41 @@ mod test {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn test_syn_received_ack_data_beyond_the_buffer_is_trimmed() {
+        let mut s = socket_with_buffer_sizes(64, 100_000);
+        s.state = State::Listen;
+        s.listen_endpoint = LISTEN_END;
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                ..SEND_TEMPL
+            }
+        );
+        recv(&mut s, Instant::from_millis(0), |repr| {
+            assert_eq!(repr.unwrap().window_len, u16::MAX)
+        });
+        assert_eq!(s.remote_win_shift, 1);
+
+        let payload = vec![0; 2 * u16::MAX as usize];
+        send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &payload,
+                ..SEND_TEMPL
+            },
+        );
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.rx_buffer.len(), 100_000);
     }
 
     #[test]
