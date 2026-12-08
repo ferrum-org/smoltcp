@@ -2127,12 +2127,7 @@ impl<'a> Socket<'a> {
                     // Clear the remote endpoint, or we'll send an RST there.
                     self.set_state(State::Closed);
                     self.tuple = None;
-                } else if ack_len == 0 {
-                    // Duplicate ACK; our FIN has not been acknowledged.
-                    // Per RFC 9293 (3.10.7.4), send a challenge ACK.
-                    return self.challenge_ack_reply(cx, ip_repr, repr);
                 }
-                // Partial ACK: fall through to advance SND.UNA normally.
             }
 
             _ => {
@@ -5979,20 +5974,13 @@ mod test {
         );
         assert_eq!(s.state, State::LastAck);
 
-        // A duplicate ACK (ack_number == SND.UNA, not the FIN ACK) must elicit a
-        // challenge ACK per RFC 9293 §3.10.7.4 and must keep the state in LAST-ACK.
         send!(
             s,
             TcpRepr {
                 seq_number: REMOTE_SEQ + 1 + 1,
                 ack_number: Some(LOCAL_SEQ + 1),
                 ..SEND_TEMPL
-            },
-            Some(TcpRepr {
-                seq_number: LOCAL_SEQ + 1 + 1,
-                ack_number: Some(REMOTE_SEQ + 1 + 1),
-                ..RECV_TEMPL
-            })
+            }
         );
         assert_eq!(s.state, State::LastAck);
 
@@ -6008,57 +5996,31 @@ mod test {
         assert_eq!(s.state, State::Closed);
     }
 
-    // RFC 9293 §3.10.7.4: duplicate ACK in LAST-ACK must elicit a challenge ACK,
-    // not be silently dropped.
     #[test]
-    fn test_last_ack_duplicate_ack_challenge_ack() {
+    fn test_last_ack_window_update_sends_queued_data() {
         let mut s = socket_last_ack();
-        // Trigger dispatch so our FIN is sent and remote_last_seq advances.
+        let _ = s.tx_buffer.enqueue_slice(b"abc");
+        s.remote_win_len = 0;
+        recv_nothing!(s);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 6,
+                ..SEND_TEMPL
+            }
+        );
         recv!(
             s,
             [TcpRepr {
                 control: TcpControl::Fin,
                 seq_number: LOCAL_SEQ + 1,
                 ack_number: Some(REMOTE_SEQ + 1 + 1),
+                payload: &b"abc"[..],
                 ..RECV_TEMPL
             }]
         );
-        assert_eq!(s.state, State::LastAck);
-
-        // Remote re-sends an ACK for SND.UNA (not the FIN).  RFC 9293 requires a
-        // challenge ACK in response so the remote can learn the current state.
-        let challenge = send(
-            &mut s,
-            Instant::from_millis(0),
-            &TcpRepr {
-                seq_number: REMOTE_SEQ + 1 + 1,
-                ack_number: Some(LOCAL_SEQ + 1),
-                ..SEND_TEMPL
-            },
-        );
-        assert_eq!(
-            challenge,
-            Some(TcpRepr {
-                seq_number: LOCAL_SEQ + 1 + 1,
-                ack_number: Some(REMOTE_SEQ + 1 + 1),
-                ..RECV_TEMPL
-            }),
-            "expected challenge ACK in response to duplicate ACK in LAST-ACK"
-        );
-        // State must remain LAST-ACK: we have not received the FIN ACK.
-        assert_eq!(s.state, State::LastAck);
-
-        // A second duplicate in the same second is rate-limited; the FIN ACK
-        // must still be correctly accepted regardless.
-        send!(
-            s,
-            TcpRepr {
-                seq_number: REMOTE_SEQ + 1 + 1,
-                ack_number: Some(LOCAL_SEQ + 1 + 1),
-                ..SEND_TEMPL
-            }
-        );
-        assert_eq!(s.state, State::Closed);
     }
 
     // A partial ACK in LAST-ACK (ack_len > 0 but not FIN ACK) advances SND.UNA
