@@ -685,6 +685,14 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Return the smoothed round-trip time (RFC 6298 SRTT) once a round trip
+    /// has been measured; the handshake gives the first sample.
+    pub fn smoothed_rtt(&self) -> Option<Duration> {
+        self.rtte
+            .have_measurement
+            .then(|| Duration::from_millis(self.rtte.srtt.into()))
+    }
+
     /// Set the window scale for a receive buffer of `capacity` octets, to
     /// grow the buffer to that size with [`Self::grow_rx_buffer`] once the
     /// connection is established. Call it after [`Self::listen`] or
@@ -4199,6 +4207,26 @@ mod test {
             }
         );
         assert_eq!(s.tuple, Some(TUPLE));
+    }
+
+    #[test]
+    fn test_connect_handshake_measures_the_rtt() {
+        let mut s = socket();
+        s.local_seq_no = LOCAL_SEQ;
+        s.socket
+            .connect(&mut s.cx, REMOTE_END, LOCAL_END.port)
+            .unwrap();
+        recv(&mut s, Instant::from_millis(1000), |repr| {
+            assert!(repr.is_ok())
+        });
+        assert_eq!(s.smoothed_rtt(), None);
+        send!(s, time 1050, TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: REMOTE_SEQ,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.smoothed_rtt(), Some(Duration::from_millis(50)));
     }
 
     #[test]
