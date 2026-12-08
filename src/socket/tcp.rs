@@ -158,6 +158,11 @@ const RTTE_MIN_RTO: u16 = 1000;
 // seconds
 const RTTE_MAX_RTO: u16 = 60_000;
 
+fn win_shift_for(capacity: usize) -> u8 {
+    let capacity_log2 = mem::size_of::<usize>() * 8 - capacity.leading_zeros() as usize;
+    capacity_log2.saturating_sub(16) as u8
+}
+
 /// Convert a user-supplied RTO to milliseconds, clamped to a usable range.
 fn rto_millis(duration: Duration) -> u16 {
     duration.total_millis().clamp(1, RTTE_MAX_RTO as u64) as u16
@@ -680,6 +685,38 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Set the window scale for a receive buffer of `capacity` octets, to
+    /// grow the buffer to that size with [`Self::grow_rx_buffer`] once the
+    /// connection is established. Call it after [`Self::listen`] or
+    /// [`Self::connect`], before the SYN or SYN-ACK is sent.
+    pub fn scale_window_for(&mut self, capacity: usize) {
+        self.remote_win_shift = win_shift_for(capacity);
+    }
+
+    /// Move the receive buffer's contents, including out-of-order data, into
+    /// a larger buffer.
+    ///
+    /// # Panics
+    /// This function panics if `rx` is smaller than the current buffer.
+    pub fn grow_rx_buffer<T>(&mut self, rx: T)
+    where
+        T: Into<managed::ManagedSlice<'a, u8>>,
+    {
+        self.rx_buffer.grow(rx);
+    }
+
+    /// Move the transmit buffer's contents, unacknowledged and unsent, into
+    /// a larger buffer.
+    ///
+    /// # Panics
+    /// This function panics if `tx` is smaller than the current buffer.
+    pub fn grow_tx_buffer<T>(&mut self, tx: T)
+    where
+        T: Into<managed::ManagedSlice<'a, u8>>,
+    {
+        self.tx_buffer.grow(tx);
+    }
+
     /// Enable or disable TCP Timestamp.
     pub fn set_tsval_generator(&mut self, generator: Option<TcpTimestampGenerator>) {
         self.tsval_generator = generator;
@@ -1004,9 +1041,6 @@ impl<'a> Socket<'a> {
     }
 
     fn reset(&mut self) {
-        let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
-
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte.reset();
@@ -1025,7 +1059,7 @@ impl<'a> Socket<'a> {
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
-        self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        self.remote_win_shift = win_shift_for(self.rx_buffer.capacity());
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
@@ -3666,6 +3700,61 @@ mod test {
         );
         assert_eq!(s.state, State::Established);
         assert_eq!(s.rx_buffer.len(), 100_000);
+    }
+
+    #[test]
+    fn test_buffers_grow_after_the_handshake() {
+        let mut s = socket_with_buffer_sizes(8, 16);
+        s.listen(LISTEN_END).unwrap();
+        s.scale_window_for(1 << 20);
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(5),
+                window_len: 16,
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: b"abc",
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+
+        s.grow_rx_buffer(vec![0; 1 << 20]);
+        assert_eq!(s.send_slice(b"0123456789"), Ok(8));
+        s.grow_tx_buffer(vec![0; 64]);
+        assert_eq!(s.send_slice(b"89"), Ok(2));
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: (((1 << 20) - 3) >> 5) as u16,
+                payload: b"0123456789",
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!(s.recv_slice(&mut [0; 8]), Ok(3));
     }
 
     #[test]

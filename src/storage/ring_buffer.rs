@@ -56,6 +56,26 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.storage.len()
     }
 
+    /// Move the contents into `storage`, unwrapped, followed by the
+    /// unallocated elements, which keep their offsets from the contents.
+    ///
+    /// # Panics
+    /// This function panics if `storage` is smaller than the current storage.
+    pub fn grow<S>(&mut self, storage: S)
+    where
+        S: Into<ManagedSlice<'a, T>>,
+        T: Copy,
+    {
+        let mut storage = storage.into();
+        let old = &self.storage;
+        assert!(storage.len() >= old.len(), "a ring buffer cannot shrink");
+        let wrapped = old.len() - self.read_at;
+        storage[..wrapped].copy_from_slice(&old[self.read_at..]);
+        storage[wrapped..old.len()].copy_from_slice(&old[..self.read_at]);
+        self.storage = storage;
+        self.read_at = 0;
+    }
+
     /// Clear the ring buffer, and reset every element.
     pub fn reset(&mut self)
     where
@@ -410,6 +430,20 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_grow_keeps_wrapped_contents_and_unallocated() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        assert_eq!(ring.enqueue_slice(b"abcdef"), 6);
+        assert_eq!(ring.dequeue_many(5), b"abcde");
+        assert_eq!(ring.enqueue_slice(b"ghij"), 4);
+        assert_eq!(ring.write_unallocated(1, b"x"), 1);
+        ring.grow(vec![0u8; 16]);
+        assert_eq!((ring.capacity(), ring.len()), (16, 5));
+        ring.enqueue_unallocated(2);
+        let data = ring.dequeue_many(7);
+        assert_eq!((&data[..5], data[6]), (&b"fghij"[..], b'x'));
+    }
 
     #[test]
     fn test_buffer_length_changes() {
