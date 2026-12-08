@@ -571,6 +571,8 @@ pub struct Socket<'a> {
     recovery_point: Option<TcpSeqNumber>,
     /// In fast recovery, the end of the last retransmitted segment.
     rtx_next: TcpSeqNumber,
+    /// Whether a partial ACK has restarted the retransmit timer in this recovery.
+    recovery_partially_acked: bool,
     /// The ranges the remote has SACKed, relative to `local_seq_no`.
     sacked: Assembler,
 
@@ -666,6 +668,7 @@ impl<'a> Socket<'a> {
             pending_fast_retransmit: false,
             recovery_point: None,
             rtx_next: TcpSeqNumber::default(),
+            recovery_partially_acked: false,
             sacked: Assembler::new(),
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
@@ -2254,6 +2257,7 @@ impl<'a> Socket<'a> {
             self.tx_waker.wake();
         }
 
+        let mut restart_rto = true;
         if let Some(ack_number) = repr.ack_number {
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
@@ -2284,6 +2288,7 @@ impl<'a> Socket<'a> {
 
                     if self.local_rx_dup_acks == 3 && self.recovery_point.is_none() {
                         self.recovery_point = Some(self.remote_last_seq);
+                        self.recovery_partially_acked = false;
                         self.rtx_next = ack_number;
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
@@ -2345,8 +2350,12 @@ impl<'a> Socket<'a> {
             if let Some(recovery_point) = self.recovery_point {
                 if ack_number >= recovery_point {
                     self.recovery_point = None;
-                } else if ack_len > 0 && self.sacked.is_empty() && ack_number >= self.rtx_next {
-                    self.pending_fast_retransmit = true;
+                } else if ack_len > 0 {
+                    restart_rto = !self.recovery_partially_acked;
+                    self.recovery_partially_acked = true;
+                    if self.sacked.is_empty() && ack_number >= self.rtx_next {
+                        self.pending_fast_retransmit = true;
+                    }
                 }
             }
 
@@ -2371,7 +2380,7 @@ impl<'a> Socket<'a> {
                 if ack_all {
                     // RFC 6298: (5.2) ACK of all outstanding data turn off the retransmit timer.
                     self.timer.set_for_idle(cx.now(), self.keep_alive);
-                } else if ack_len > 0 {
+                } else if ack_len > 0 && restart_rto {
                     // (5.3) ACK of new data in ESTABLISHED state restart the retransmit timer.
                     let rto = self.rtte.retransmission_timeout();
                     self.timer.set_for_retransmit(cx.now(), rto);
@@ -7407,6 +7416,64 @@ mod test {
         });
         assert_eq!(s.recovery_point, None);
         recv_nothing!(s, time 1150);
+    }
+
+    #[test]
+    fn test_fast_retransmit_only_the_first_partial_ack_restarts_the_rto() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.send_slice(b"aaaBBBcccDDDeeeFFF").unwrap();
+        for (i, chunk) in [&b"aaa"[..], b"BBB", b"ccc", b"DDD", b"eee", b"FFF"]
+            .into_iter()
+            .enumerate()
+        {
+            recv!(s, time 1000, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3 * i,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    chunk,
+                ..RECV_TEMPL
+            }));
+        }
+        for _ in 0..4 {
+            send!(s, time 1050, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            });
+        }
+        recv!(s, time 1060, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaa"[..],
+            ..RECV_TEMPL
+        }));
+
+        send!(s, time 1100, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        });
+        let restarted = s.timer;
+        assert!(restarted.is_retransmit());
+        recv!(s, time 1100, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"ccc"[..],
+            ..RECV_TEMPL
+        }));
+
+        send!(s, time 1200, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 12),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.timer, restarted);
+        recv!(s, time 1200, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 12,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"eee"[..],
+            ..RECV_TEMPL
+        }));
     }
 
     #[test]
