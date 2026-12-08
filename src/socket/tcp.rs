@@ -164,6 +164,13 @@ fn rto_millis(duration: Duration) -> u16 {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct SackHole {
+    offset: usize,
+    len: usize,
+    fits_cwnd: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 struct RttEstimator {
     /// true if we have made at least one rtt measurement.
@@ -559,6 +566,8 @@ pub struct Socket<'a> {
     recovery_point: Option<TcpSeqNumber>,
     /// In fast recovery, the end of the last retransmitted segment.
     rtx_next: TcpSeqNumber,
+    /// The ranges the remote has SACKed, relative to `local_seq_no`.
+    sacked: Assembler,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -652,6 +661,7 @@ impl<'a> Socket<'a> {
             pending_fast_retransmit: false,
             recovery_point: None,
             rtx_next: TcpSeqNumber::default(),
+            sacked: Assembler::new(),
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1002,6 +1012,7 @@ impl<'a> Socket<'a> {
         self.rtte.reset();
         self.assembler = Assembler::new();
         self.recovery_point = None;
+        self.sacked.clear();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
         self.rx_fin_received = false;
@@ -1489,6 +1500,30 @@ impl<'a> Socket<'a> {
     /// Number of octets transmitted but not yet ACKed.
     fn flight_size(&self) -> usize {
         self.remote_last_seq - self.local_seq_no
+    }
+
+    /// In fast recovery with SACK (RFC 6675, simplified), the next hole to
+    /// retransmit: the first unSACKed octets from `rtx_next` below the highest
+    /// SACKed octet.
+    fn sack_hole(&self) -> Option<SackHole> {
+        self.recovery_point?;
+        let from = self.rtx_next.max(self.local_seq_no) - self.local_seq_no;
+        let (mut hole, mut sacked_end, mut in_flight) = (None, 0, 0);
+        for (left, right) in self.sacked.iter_data() {
+            let start = from.max(sacked_end);
+            if hole.is_none() && left > start {
+                hole = Some((start, left - start));
+            }
+            in_flight += left.min(from).saturating_sub(sacked_end);
+            sacked_end = right;
+        }
+        in_flight += self.flight_size().saturating_sub(sacked_end);
+        let (offset, len) = hole?;
+        Some(SackHole {
+            offset,
+            len,
+            fits_cwnd: in_flight < self.congestion_controller.inner().window(),
+        })
     }
 
     fn cwnd_remaining(&self) -> usize {
@@ -2243,12 +2278,31 @@ impl<'a> Socket<'a> {
 
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
+            if ack_number > self.local_seq_no {
+                self.sacked.shift(ack_number - self.local_seq_no);
+            }
             self.local_seq_no = ack_number;
+
+            let sent_end = self
+                .remote_last_seq
+                .min(self.local_seq_no + self.tx_buffer.len());
+            for &(left, right) in repr.sack_ranges.iter().flatten() {
+                let left = TcpSeqNumber(left as i32).max(self.local_seq_no);
+                let right = TcpSeqNumber(right as i32).min(sent_end);
+                if left < right
+                    && self
+                        .sacked
+                        .add(left - self.local_seq_no, right - left)
+                        .is_err()
+                {
+                    net_debug!("too many SACKed ranges, dropping {}..{}", left, right);
+                }
+            }
 
             if let Some(recovery_point) = self.recovery_point {
                 if ack_number >= recovery_point {
                     self.recovery_point = None;
-                } else if ack_len > 0 && ack_number >= self.rtx_next {
+                } else if ack_len > 0 && self.sacked.is_empty() && ack_number >= self.rtx_next {
                     self.pending_fast_retransmit = true;
                 }
             }
@@ -2399,6 +2453,9 @@ impl<'a> Socket<'a> {
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
         if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+            return true;
+        }
+        if self.sack_hole().is_some_and(|hole| hole.fits_cwnd) {
             return true;
         }
 
@@ -2590,6 +2647,7 @@ impl<'a> Socket<'a> {
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
                 self.recovery_point = None;
+                self.sacked.clear();
             } else {
                 // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
                 net_debug!("retransmitting for fast-retransmit");
@@ -2740,13 +2798,18 @@ impl<'a> Socket<'a> {
                 let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
-                let offset = if self.pending_fast_retransmit {
-                    let size = effective_mss.min(self.tx_buffer.len());
-                    repr.seq_number = self.local_seq_no;
-                    repr.payload = self.tx_buffer.get_allocated(0, size);
+                let sack_hole = self.sack_hole();
+                let offset = if self.pending_fast_retransmit
+                    || sack_hole.is_some_and(|hole| hole.fits_cwnd)
+                {
+                    let (offset, len) =
+                        sack_hole.map_or((0, self.tx_buffer.len()), |hole| (hole.offset, hole.len));
+                    let size = effective_mss.min(len);
+                    repr.seq_number = self.local_seq_no + offset;
+                    repr.payload = self.tx_buffer.get_allocated(offset, size);
                     retransmitted_end = Some(repr.seq_number + repr.payload.len());
 
-                    0
+                    offset
                 } else {
                     // Right edge of window, ie the max sequence number we're allowed to send.
                     let win_right_edge = self.local_seq_no + self.remote_win_len;
@@ -7205,6 +7268,120 @@ mod test {
             });
         }
         recv_nothing!(s, time 1120);
+    }
+
+    fn sack(left: TcpSeqNumber, right: TcpSeqNumber) -> Option<(u32, u32)> {
+        Some((left.0 as u32, right.0 as u32))
+    }
+
+    #[test]
+    fn test_sack_recovery_resends_every_hole_at_once() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        send!(s, time 0, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        });
+        s.send_slice(b"aaaBBBcccDDDeeeFFF").unwrap();
+        for (i, chunk) in [&b"aaa"[..], b"BBB", b"ccc", b"DDD", b"eee", b"FFF"]
+            .into_iter()
+            .enumerate()
+        {
+            recv!(s, time 1000, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3 * i,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    chunk,
+                ..RECV_TEMPL
+            }));
+        }
+        let at = |i: usize| LOCAL_SEQ + 1 + 3 * i;
+        for sack_ranges in [
+            [sack(at(1), at(2)), None, None],
+            [sack(at(3), at(4)), sack(at(1), at(2)), None],
+            [sack(at(5), at(6)), sack(at(3), at(4)), sack(at(1), at(2))],
+        ] {
+            send!(s, time 1050, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                sack_ranges,
+                ..SEND_TEMPL
+            });
+        }
+
+        for (i, chunk) in [(0, &b"aaa"[..]), (2, b"ccc"), (4, b"eee")] {
+            recv!(s, time 1060, Ok(TcpRepr {
+                seq_number: at(i),
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    chunk,
+                ..RECV_TEMPL
+            }));
+        }
+        recv_nothing!(s, time 1060);
+
+        send!(s, time 1100, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(at(6)),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.recovery_point, None);
+        assert!(s.sacked.is_empty());
+        recv_nothing!(s, time 1100);
+    }
+
+    #[test]
+    fn test_sack_hole_across_the_ring_end_is_resent_without_a_gap() {
+        let mut s = socket_established_with_buffer_sizes(12, 64);
+        s.remote_mss = 4;
+        s.set_nagle_enabled(false);
+        send!(s, time 0, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        });
+        s.send_slice(b"xxxxxxxxxx").unwrap();
+        for (offset, chunk) in [(0, &b"xxxx"[..]), (4, b"xxxx"), (8, b"xx")] {
+            recv!(s, time 10, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + offset,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    chunk,
+                ..RECV_TEMPL
+            }));
+        }
+        send!(s, time 20, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 8),
+            ..SEND_TEMPL
+        });
+
+        let base = LOCAL_SEQ + 1 + 10;
+        s.send_slice(b"aaaaBBBBcc").unwrap();
+        for (offset, chunk) in [(0, &b"aa"[..]), (2, b"aaBB"), (6, b"BBcc")] {
+            recv!(s, time 30, Ok(TcpRepr {
+                seq_number: base + offset,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    chunk,
+                ..RECV_TEMPL
+            }));
+        }
+        for _ in 0..4 {
+            send!(s, time 50, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(base),
+                sack_ranges: [sack(base + 6, base + 10), None, None],
+                ..SEND_TEMPL
+            });
+        }
+
+        for (offset, chunk) in [(0, &b"aa"[..]), (2, b"aaBB")] {
+            recv!(s, time 60, Ok(TcpRepr {
+                seq_number: base + offset,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    chunk,
+                ..RECV_TEMPL
+            }));
+        }
+        recv_nothing!(s, time 60);
     }
 
     #[test]

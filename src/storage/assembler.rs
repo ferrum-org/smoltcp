@@ -186,6 +186,15 @@ impl Assembler {
         size
     }
 
+    /// Forget the first `size` octets, holes or data, and move the offsets of
+    /// the rest down by `size`.
+    pub fn shift(&mut self, size: usize) {
+        if let Some(ranges) = &mut self.ranges {
+            ranges.shift(size);
+        }
+        self.free_if_empty();
+    }
+
     /// Add a segment, then remove_front.
     ///
     /// This is equivalent to calling `add` then `remove_front` individually,
@@ -382,6 +391,20 @@ impl Ranges {
         }
     }
 
+    fn shift(&mut self, mut size: usize) {
+        while size > 0 && self.front().has_data() {
+            let front = &mut self.contigs[0];
+            if size < front.total_size() {
+                let hole = front.hole_size.min(size);
+                front.hole_size -= hole;
+                front.data_size -= size - hole;
+                return;
+            }
+            size -= front.total_size();
+            self.remove_contig_at(0);
+        }
+    }
+
     /// Add a segment, then remove_front.
     ///
     /// This is equivalent to calling `add` then `remove_front` individually,
@@ -436,6 +459,19 @@ mod test {
     #[test]
     fn test_new() {
         let assr = Assembler::new();
+        assert_eq!(assr, contigs![]);
+    }
+
+    #[test]
+    fn test_shift_through_holes_and_data() {
+        let mut assr = contigs![(4, 8), (4, 4)];
+        assr.shift(2);
+        assert_eq!(assr, contigs![(2, 8), (4, 4)]);
+        assr.shift(5);
+        assert_eq!(assr, contigs![(0, 5), (4, 4)]);
+        assr.shift(7);
+        assert_eq!(assr, contigs![(2, 4)]);
+        assr.shift(10);
         assert_eq!(assr, contigs![]);
     }
 
