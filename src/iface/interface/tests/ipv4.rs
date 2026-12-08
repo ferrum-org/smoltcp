@@ -1473,11 +1473,9 @@ fn get_source_address(#[case] medium: Medium) {
         addrs.clear();
 
         addrs
-            .push(IpCidr::Ipv4(Ipv4Cidr::new(OWN_UNIQUE_LOCAL_ADDR1, 24)))
-            .unwrap();
+            .push(IpCidr::Ipv4(Ipv4Cidr::new(OWN_UNIQUE_LOCAL_ADDR1, 24)));
         addrs
-            .push(IpCidr::Ipv4(Ipv4Cidr::new(OWN_UNIQUE_LOCAL_ADDR2, 24)))
-            .unwrap();
+            .push(IpCidr::Ipv4(Ipv4Cidr::new(OWN_UNIQUE_LOCAL_ADDR2, 24)));
     });
 
     // List of addresses we test:

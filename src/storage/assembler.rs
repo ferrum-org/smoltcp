@@ -1,5 +1,7 @@
 use core::fmt;
 
+use alloc::boxed::Box;
+
 use crate::config::ASSEMBLER_MAX_SEGMENT_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,18 +95,27 @@ impl Contig {
 /// A buffer (re)assembler.
 ///
 /// Currently, up to a hardcoded limit of 4 or 32 holes can be tracked in the buffer.
+///
+/// Xray patch: the ranges live on the heap while there are any. A socket
+/// slot is as large as a TCP socket (two assemblers) and outlives it, so
+/// 256 inline ranges cost 8 KiB per slot.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Assembler {
+    ranges: Option<Box<Ranges>>,
+}
+
+// Invariant on Ranges::contigs:
+// - There's an index `i` where all contigs before have data, and all contigs after don't (are unused).
+// - All contigs with data must have hole_size != 0, except the first.
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct Ranges {
     contigs: [Contig; ASSEMBLER_MAX_SEGMENT_COUNT],
 }
 
 impl fmt::Display for Assembler {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "[ ")?;
-        for contig in self.contigs.iter() {
-            if !contig.has_data() {
-                break;
-            }
+        for contig in self.contigs() {
             write!(f, "{contig} ")?;
         }
         write!(f, "]")?;
@@ -116,31 +127,121 @@ impl fmt::Display for Assembler {
 impl defmt::Format for Assembler {
     fn format(&self, fmt: defmt::Formatter) {
         defmt::write!(fmt, "[ ");
-        for contig in self.contigs.iter() {
-            if !contig.has_data() {
-                break;
-            }
+        for contig in self.contigs() {
             defmt::write!(fmt, "{} ", contig);
         }
         defmt::write!(fmt, "]");
     }
 }
 
-// Invariant on Assembler::contigs:
-// - There's an index `i` where all contigs before have data, and all contigs after don't (are unused).
-// - All contigs with data must have hole_size != 0, except the first.
-
 impl Assembler {
     /// Create a new buffer assembler.
     pub const fn new() -> Assembler {
-        const EMPTY: Contig = Contig::empty();
-        Assembler {
-            contigs: [EMPTY; ASSEMBLER_MAX_SEGMENT_COUNT],
-        }
+        Assembler { ranges: None }
     }
 
     pub fn clear(&mut self) {
-        self.contigs.fill(Contig::empty());
+        self.ranges = None;
+    }
+
+    /// The contigs with data.
+    fn contigs(&self) -> impl Iterator<Item = &Contig> + '_ {
+        let contigs = self.ranges.iter().flat_map(|ranges| ranges.contigs.iter());
+        contigs.take_while(|contig| contig.has_data())
+    }
+
+    /// Frees the ranges once none is left.
+    fn free_if_empty(&mut self) {
+        if self.ranges.as_ref().is_some_and(|ranges| ranges.is_empty()) {
+            self.ranges = None;
+        }
+    }
+
+    /// Return length of the front contiguous range without removing it from the assembler
+    pub fn peek_front(&self) -> usize {
+        self.ranges.as_ref().map_or(0, |ranges| ranges.peek_front())
+    }
+
+    /// Return whether the assembler contains no data.
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_none()
+    }
+
+    /// Add a new contiguous range to the assembler,
+    /// or return `Err(TooManyHolesError)` if too many discontinuities are already recorded.
+    pub fn add(&mut self, offset: usize, size: usize) -> Result<(), TooManyHolesError> {
+        if size == 0 {
+            return Ok(());
+        }
+        let ranges = self.ranges.get_or_insert_with(|| Box::new(Ranges::new()));
+        ranges.add(offset, size)
+    }
+
+    /// Remove a contiguous range from the front of the assembler.
+    /// If no such range, return 0.
+    pub fn remove_front(&mut self) -> usize {
+        let size = self.ranges.as_mut().map_or(0, |ranges| ranges.remove_front());
+        self.free_if_empty();
+        size
+    }
+
+    /// Xray patch: forgets the first `size` octets, holes or data; the
+    /// offsets of the rest move down by `size`.
+    pub fn shift(&mut self, size: usize) {
+        if let Some(ranges) = &mut self.ranges {
+            ranges.shift(size);
+        }
+        self.free_if_empty();
+    }
+
+    /// Add a segment, then remove_front.
+    ///
+    /// This is equivalent to calling `add` then `remove_front` individually,
+    /// except it's guaranteed to not fail when offset = 0.
+    /// This is required for TCP: we must never drop the next expected segment, or
+    /// the protocol might get stuck.
+    pub fn add_then_remove_front(
+        &mut self,
+        offset: usize,
+        size: usize,
+    ) -> Result<usize, TooManyHolesError> {
+        let Some(ranges) = &mut self.ranges else {
+            // In order: nothing to keep.
+            if offset == 0 {
+                return Ok(size);
+            }
+            return self.add(offset, size).map(|()| 0);
+        };
+        let front = ranges.add_then_remove_front(offset, size);
+        self.free_if_empty();
+        front
+    }
+
+    /// Iterate over all of the contiguous data ranges.
+    ///
+    /// Returns `(offset, size)` tuples for each contiguous data range, where
+    /// offset is relative to the start of the assembler.
+    ///
+    ///    Data        Hole        Data
+    /// |--- 100 ---|--- 200 ---|--- 100 ---|
+    ///
+    /// Would return the ranges: ``(0, 100), (300, 400)``
+    pub fn iter_data(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut offset = 0;
+        self.contigs().map(move |contig| {
+            offset += contig.hole_size;
+            let left = offset;
+            offset += contig.data_size;
+            (left, offset)
+        })
+    }
+}
+
+impl Ranges {
+    fn new() -> Ranges {
+        Ranges {
+            contigs: [Contig::empty(); ASSEMBLER_MAX_SEGMENT_COUNT],
+        }
     }
 
     fn front(&self) -> Contig {
@@ -148,7 +249,7 @@ impl Assembler {
     }
 
     /// Return length of the front contiguous range without removing it from the assembler
-    pub fn peek_front(&self) -> usize {
+    fn peek_front(&self) -> usize {
         let front = self.front();
         if front.has_hole() { 0 } else { front.data_size }
     }
@@ -158,7 +259,7 @@ impl Assembler {
     }
 
     /// Return whether the assembler contains no data.
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         !self.front().has_data()
     }
 
@@ -193,7 +294,7 @@ impl Assembler {
 
     /// Add a new contiguous range to the assembler,
     /// or return `Err(TooManyHolesError)` if too many discontinuities are already recorded.
-    pub fn add(&mut self, mut offset: usize, size: usize) -> Result<(), TooManyHolesError> {
+    fn add(&mut self, mut offset: usize, size: usize) -> Result<(), TooManyHolesError> {
         if size == 0 {
             return Ok(());
         }
@@ -279,7 +380,7 @@ impl Assembler {
 
     /// Remove a contiguous range from the front of the assembler.
     /// If no such range, return 0.
-    pub fn remove_front(&mut self) -> usize {
+    fn remove_front(&mut self) -> usize {
         let front = self.front();
         if front.has_hole() || !front.has_data() {
             0
@@ -290,13 +391,27 @@ impl Assembler {
         }
     }
 
+    fn shift(&mut self, mut size: usize) {
+        while size > 0 && self.front().has_data() {
+            let front = &mut self.contigs[0];
+            if size < front.total_size() {
+                let hole = front.hole_size.min(size);
+                front.hole_size -= hole;
+                front.data_size -= size - hole;
+                return;
+            }
+            size -= front.total_size();
+            self.remove_contig_at(0);
+        }
+    }
+
     /// Add a segment, then remove_front.
     ///
     /// This is equivalent to calling `add` then `remove_front` individually,
     /// except it's guaranteed to not fail when offset = 0.
     /// This is required for TCP: we must never drop the next expected segment, or
     /// the protocol might get stuck.
-    pub fn add_then_remove_front(
+    fn add_then_remove_front(
         &mut self,
         offset: usize,
         size: usize,
@@ -311,30 +426,6 @@ impl Assembler {
 
         self.add(offset, size)?;
         Ok(self.remove_front())
-    }
-
-    /// Iterate over all of the contiguous data ranges.
-    ///
-    /// Returns `(offset, size)` tuples for each contiguous data range, where
-    /// offset is relative to the start of the assembler.
-    ///
-    ///    Data        Hole        Data
-    /// |--- 100 ---|--- 200 ---|--- 100 ---|
-    ///
-    /// Would return the ranges: ``(0, 100), (300, 400)``
-    pub fn iter_data(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let mut offset = 0;
-        self.contigs.iter().filter_map(move |contig| {
-            offset += contig.hole_size;
-            let left = offset;
-            offset += contig.data_size;
-            let right = offset;
-            if left < right {
-                Some((left, right))
-            } else {
-                None
-            }
-        })
     }
 }
 
@@ -354,7 +445,8 @@ mod test {
                     data_size,
                 };
             }
-            Assembler { contigs }
+            let ranges = (!vec.is_empty()).then(|| Box::new(Ranges { contigs }));
+            Assembler { ranges }
         }
     }
 
@@ -367,6 +459,20 @@ mod test {
     #[test]
     fn test_new() {
         let assr = Assembler::new();
+        assert_eq!(assr, contigs![]);
+    }
+
+    // Xray patch.
+    #[test]
+    fn test_shift_through_holes_and_data() {
+        let mut assr = contigs![(4, 8), (4, 4)];
+        assr.shift(2);
+        assert_eq!(assr, contigs![(2, 8), (4, 4)]);
+        assr.shift(5);
+        assert_eq!(assr, contigs![(0, 5), (4, 4)]);
+        assr.shift(7);
+        assert_eq!(assr, contigs![(2, 4)]);
+        assr.shift(10);
         assert_eq!(assr, contigs![]);
     }
 

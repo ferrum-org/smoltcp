@@ -56,6 +56,23 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.storage.len()
     }
 
+    /// Xray patch: moves the contents into the larger `storage`, with the
+    /// unallocated elements after them (a TCP receive buffer's out-of-order data).
+    pub fn grow<S>(&mut self, storage: S)
+    where
+        S: Into<ManagedSlice<'a, T>>,
+        T: Copy,
+    {
+        let mut storage = storage.into();
+        let (old, read_at) = (&self.storage, self.read_at);
+        let wrapped = old.len() - read_at;
+        assert!(storage.len() >= old.len(), "a ring buffer cannot shrink");
+        storage[..wrapped].copy_from_slice(&old[read_at..]);
+        storage[wrapped..old.len()].copy_from_slice(&old[..read_at]);
+        self.storage = storage;
+        self.read_at = 0;
+    }
+
     /// Clear the ring buffer, and reset every element.
     pub fn reset(&mut self)
     where
@@ -410,6 +427,20 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_grow_keeps_wrapped_contents_and_unallocated() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        ring.enqueue_slice(b"abcdef");
+        ring.dequeue_many(5);
+        ring.enqueue_slice(b"ghij");
+        ring.write_unallocated(1, b"x");
+        ring.grow(vec![0u8; 16]);
+        assert_eq!((ring.capacity(), ring.len()), (16, 5));
+        ring.enqueue_unallocated(2);
+        let data = ring.dequeue_many(7);
+        assert_eq!((&data[..5], data[6]), (&b"fghij"[..], b'x'));
+    }
 
     #[test]
     fn test_buffer_length_changes() {

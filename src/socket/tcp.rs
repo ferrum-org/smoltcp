@@ -152,7 +152,8 @@ const RTTE_K: u32 = 4;
 
 // RFC 6298 (2.4): Whenever RTO is computed, if it is less than 1 second, then the
 // RTO SHOULD be rounded up to 1 second.
-const RTTE_MIN_RTO: u32 = 1000;
+// xray patch: 200 ms like Linux and gVisor; 1 s stalls every tail loss.
+const RTTE_MIN_RTO: u32 = 200;
 
 // RFC 6298 (2.5) A maximum value MAY be placed on RTO provided it is at least 60
 // seconds
@@ -523,6 +524,13 @@ pub struct Socket<'a> {
     local_rx_dup_acks: u8,
     /// If a fast retransmit needs to occur
     pending_fast_retransmit: bool,
+    /// xray patch: the highest sequence sent when fast recovery began
+    /// (RFC 6582 `recover`), until it is acknowledged.
+    recovery_point: Option<TcpSeqNumber>,
+    /// xray patch: the ranges the peer has SACKed, from `local_seq_no`.
+    sacked: Assembler,
+    /// xray patch: in recovery, the end of the last resent segment.
+    rtx_next: TcpSeqNumber,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -614,6 +622,9 @@ impl<'a> Socket<'a> {
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
+            recovery_point: None,
+            sacked: Assembler::new(),
+            rtx_next: TcpSeqNumber::default(),
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -630,6 +641,39 @@ impl<'a> Socket<'a> {
             #[cfg(feature = "socket-tcp-pause-synack")]
             synack_paused: false,
         }
+    }
+
+    /// Xray patch: the window scale of a `capacity`-byte receive buffer, for
+    /// a listening socket that [`Self::grow_rx_buffer`] gives it once
+    /// established. Call it after [`Self::listen`], which resets the scale.
+    pub fn scale_window_for(&mut self, capacity: usize) {
+        let log2 = mem::size_of::<usize>() * 8 - capacity.leading_zeros() as usize;
+        self.remote_win_shift = log2.saturating_sub(16) as u8;
+    }
+
+    /// Xray patch: the smoothed RTT once one was measured (the handshake
+    /// gives a dialed connection its first).
+    pub fn smoothed_rtt(&self) -> Option<Duration> {
+        self.rtte
+            .have_measurement
+            .then(|| Duration::from_millis(self.rtte.srtt.into()))
+    }
+
+    /// Xray patch: moves the receive buffer's contents into a larger one.
+    pub fn grow_rx_buffer<T>(&mut self, rx: T)
+    where
+        T: Into<managed::ManagedSlice<'a, u8>>,
+    {
+        self.rx_buffer.grow(rx);
+    }
+
+    /// Xray patch: moves the send buffer's contents (unacknowledged and
+    /// unsent data) into a larger one.
+    pub fn grow_tx_buffer<T>(&mut self, tx: T)
+    where
+        T: Into<managed::ManagedSlice<'a, u8>>,
+    {
+        self.tx_buffer.grow(tx);
     }
 
     /// Enable or disable TCP Timestamp.
@@ -909,6 +953,8 @@ impl<'a> Socket<'a> {
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
         self.assembler = Assembler::new();
+        self.sacked = Assembler::new();
+        self.recovery_point = None;
         self.tx_buffer.clear();
         self.rx_buffer.clear();
         self.rx_fin_received = false;
@@ -1398,6 +1444,28 @@ impl<'a> Socket<'a> {
         self.remote_last_seq - self.local_seq_no
     }
 
+    /// Xray patch (RFC 6675, simplified): in recovery, the next hole to
+    /// resend, `(offset, len)` from `local_seq_no`: unSACKed octets from
+    /// `rtx_next` below the highest SACKed one. With it, whether the octets
+    /// in flight (resent holes, everything past the highest SACK) leave room
+    /// in the congestion window.
+    fn sack_hole(&self) -> Option<((usize, usize), bool)> {
+        self.recovery_point?;
+        let from = self.rtx_next.max(self.local_seq_no) - self.local_seq_no;
+        let (mut hole, mut end, mut in_flight) = (None, 0, 0);
+        for (left, right) in self.sacked.iter_data() {
+            let start = from.max(end);
+            if hole.is_none() && left > start {
+                hole = Some((start, left - start));
+            }
+            in_flight += left.min(from).saturating_sub(end);
+            end = right;
+        }
+        in_flight += self.flight_size().saturating_sub(end);
+        let room = in_flight < self.congestion_controller.inner().window();
+        hole.map(|hole| (hole, room))
+    }
+
     fn cwnd_remaining(&self) -> usize {
         self.congestion_controller
             .inner()
@@ -1704,11 +1772,16 @@ impl<'a> Socket<'a> {
         }
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
-        let window_end = if let Some(last_ack) = self.remote_last_ack {
+        let mut window_end = if let Some(last_ack) = self.remote_last_ack {
             last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
         } else {
             window_start
         };
+        // Xray patch: the SYN-ACK's window is unscaled, so the shift above can
+        // exceed the (handshake) buffer; never accept more than fits.
+        if window_end > window_start + self.rx_buffer.window() {
+            window_end = window_start + self.rx_buffer.window();
+        }
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
 
@@ -2042,12 +2115,9 @@ impl<'a> Socket<'a> {
                     // Clear the remote endpoint, or we'll send an RST there.
                     self.set_state(State::Closed);
                     self.tuple = None;
-                } else if ack_len == 0 {
-                    // Duplicate ACK; our FIN has not been acknowledged.
-                    // Per RFC 9293 (3.10.7.4), send a challenge ACK.
-                    return self.challenge_ack_reply(cx, ip_repr, repr);
                 }
-                // Partial ACK: fall through to advance SND.UNA normally.
+                // xray patch: any other ACK (a window update, a duplicate)
+                // is processed like in the other states.
             }
 
             _ => {
@@ -2116,7 +2186,10 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 {
+                    // xray patch: not again within a recovery (RFC 6582 3.2).
+                    if self.local_rx_dup_acks == 3 && self.recovery_point.is_none() {
+                        self.recovery_point = Some(self.remote_last_seq);
+                        self.rtx_next = ack_number;
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -2153,7 +2226,34 @@ impl<'a> Socket<'a> {
 
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
+            if ack_number > self.local_seq_no {
+                self.sacked.shift(ack_number - self.local_seq_no);
+            }
             self.local_seq_no = ack_number;
+
+            // xray patch, RFC 2018: keep the peer's SACK blocks of data sent
+            // (since the last RTO) for recovery.
+            let sent = self
+                .remote_last_seq
+                .min(self.local_seq_no + self.tx_buffer.len());
+            for &(left, right) in repr.sack_ranges.iter().flatten() {
+                let left = TcpSeqNumber(left as i32).max(self.local_seq_no);
+                let right = TcpSeqNumber(right as i32).min(sent);
+                if left < right {
+                    let _ = self.sacked.add(left - self.local_seq_no, right - left);
+                }
+            }
+
+            // xray patch, RFC 6582 (NewReno): a partial ACK during fast
+            // recovery resends the next hole now instead of after an RTO;
+            // with SACK blocks `sack_hole` finds the holes.
+            if let Some(point) = self.recovery_point {
+                if ack_number >= point {
+                    self.recovery_point = None;
+                } else if ack_len > 0 && self.sacked.is_empty() && ack_number >= self.rtx_next {
+                    self.pending_fast_retransmit = true;
+                }
+            }
 
             // During retransmission, if an earlier segment got lost but later was
             // successfully received, self.local_seq_no can move past self.remote_last_seq.
@@ -2208,6 +2308,11 @@ impl<'a> Socket<'a> {
             return None;
         }
 
+        // xray patch: an empty buffer restarts at its front, so a reader
+        // that keeps up touches a few pages, not the whole ring.
+        if self.rx_buffer.is_empty() && self.assembler.is_empty() {
+            self.rx_buffer.clear();
+        }
         let assembler_was_empty = self.assembler.is_empty();
 
         // Try adding payload octets to the assembler.
@@ -2299,6 +2404,9 @@ impl<'a> Socket<'a> {
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
         if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+            return true;
+        }
+        if self.sack_hole().is_some_and(|(_, room)| room) {
             return true;
         }
 
@@ -2489,6 +2597,9 @@ impl<'a> Socket<'a> {
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
+                // xray patch: everything unacknowledged is resent anyway.
+                self.recovery_point = None;
+                self.sacked.clear();
             } else {
                 // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
                 net_debug!("retransmitting for fast-retransmit");
@@ -2631,14 +2742,23 @@ impl<'a> Socket<'a> {
                 let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
-                let offset = if self.pending_fast_retransmit {
-                    let size = effective_mss.min(self.tx_buffer.len());
-                    repr.seq_number = self.local_seq_no;
-                    repr.payload = self.tx_buffer.get_allocated(0, size);
+                let sack_hole = self.sack_hole();
+                let offset = if self.pending_fast_retransmit
+                    || sack_hole.is_some_and(|(_, room)| room)
+                {
+                    // xray patch: the next SACK hole, else the first unACKed segment.
+                    let (offset, len) =
+                        sack_hole.map_or((0, self.tx_buffer.len()), |(hole, _)| hole);
+                    let size = effective_mss.min(len);
+                    repr.seq_number = self.local_seq_no + offset;
+                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    // Short of `size` where the hole crosses the ring's end.
+                    self.rtx_next = repr.seq_number + repr.payload.len();
+                    self.rtte.on_retransmit();
 
                     self.pending_fast_retransmit = false;
 
-                    0
+                    offset
                 } else {
                     // Right edge of window, ie the max sequence number we're allowed to send.
                     let win_right_edge = self.local_seq_no + self.remote_win_len;
@@ -2918,7 +3038,6 @@ impl<'a> fmt::Write for Socket<'a> {
 #[cfg(all(test, feature = "medium-ip"))]
 mod test {
     use super::*;
-    use crate::config::IFACE_MAX_ADDR_COUNT;
     use crate::wire::{IpCidr, IpRepr};
     use std::ops::{Deref, DerefMut};
     use std::vec::Vec;
@@ -4753,6 +4872,31 @@ mod test {
         );
     }
 
+    /// Xray patch: the SYN-ACK window is unscaled, but the next segment's
+    /// window is shifted by the full buffer's scale; data past the small
+    /// handshake buffer is trimmed, not enqueued past it.
+    #[test]
+    fn test_syn_received_ack_with_data_past_the_buffer() {
+        let mut s = socket_syn_received_with_buffer_sizes(64, 16384);
+        s.remote_win_scale = Some(0);
+        s.remote_win_shift = 2;
+        s.remote_last_ack = Some(REMOTE_SEQ + 1);
+        s.remote_last_win = 16384;
+        let payload = vec![0; 20000];
+        send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &payload,
+                ..SEND_TEMPL
+            },
+        );
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.rx_buffer.len(), 16384);
+    }
+
     #[test]
     fn test_established_send() {
         let mut s = socket_established();
@@ -5884,20 +6028,15 @@ mod test {
         );
         assert_eq!(s.state, State::LastAck);
 
-        // A duplicate ACK (ack_number == SND.UNA, not the FIN ACK) must elicit a
-        // challenge ACK per RFC 9293 §3.10.7.4 and must keep the state in LAST-ACK.
+        // A duplicate ACK (ack_number == SND.UNA, not the FIN ACK) keeps the
+        // state in LAST-ACK.
         send!(
             s,
             TcpRepr {
                 seq_number: REMOTE_SEQ + 1 + 1,
                 ack_number: Some(LOCAL_SEQ + 1),
                 ..SEND_TEMPL
-            },
-            Some(TcpRepr {
-                seq_number: LOCAL_SEQ + 1 + 1,
-                ack_number: Some(REMOTE_SEQ + 1 + 1),
-                ..RECV_TEMPL
-            })
+            }
         );
         assert_eq!(s.state, State::LastAck);
 
@@ -5913,57 +6052,33 @@ mod test {
         assert_eq!(s.state, State::Closed);
     }
 
-    // RFC 9293 §3.10.7.4: duplicate ACK in LAST-ACK must elicit a challenge ACK,
-    // not be silently dropped.
+    // xray patch: a window update in LAST-ACK is taken, so the data queued
+    // before the FIN leaves at once instead of at the next zero-window probe.
     #[test]
-    fn test_last_ack_duplicate_ack_challenge_ack() {
+    fn test_last_ack_window_update_sends_queued_data() {
         let mut s = socket_last_ack();
-        // Trigger dispatch so our FIN is sent and remote_last_seq advances.
+        let _ = s.tx_buffer.enqueue_slice(b"abc");
+        s.remote_win_len = 0;
+        recv_nothing!(s);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 6,
+                ..SEND_TEMPL
+            }
+        );
         recv!(
             s,
             [TcpRepr {
                 control: TcpControl::Fin,
                 seq_number: LOCAL_SEQ + 1,
                 ack_number: Some(REMOTE_SEQ + 1 + 1),
+                payload: &b"abc"[..],
                 ..RECV_TEMPL
             }]
         );
-        assert_eq!(s.state, State::LastAck);
-
-        // Remote re-sends an ACK for SND.UNA (not the FIN).  RFC 9293 requires a
-        // challenge ACK in response so the remote can learn the current state.
-        let challenge = send(
-            &mut s,
-            Instant::from_millis(0),
-            &TcpRepr {
-                seq_number: REMOTE_SEQ + 1 + 1,
-                ack_number: Some(LOCAL_SEQ + 1),
-                ..SEND_TEMPL
-            },
-        );
-        assert_eq!(
-            challenge,
-            Some(TcpRepr {
-                seq_number: LOCAL_SEQ + 1 + 1,
-                ack_number: Some(REMOTE_SEQ + 1 + 1),
-                ..RECV_TEMPL
-            }),
-            "expected challenge ACK in response to duplicate ACK in LAST-ACK"
-        );
-        // State must remain LAST-ACK: we have not received the FIN ACK.
-        assert_eq!(s.state, State::LastAck);
-
-        // A second duplicate in the same second is rate-limited; the FIN ACK
-        // must still be correctly accepted regardless.
-        send!(
-            s,
-            TcpRepr {
-                seq_number: REMOTE_SEQ + 1 + 1,
-                ack_number: Some(LOCAL_SEQ + 1 + 1),
-                ..SEND_TEMPL
-            }
-        );
-        assert_eq!(s.state, State::Closed);
     }
 
     // A partial ACK in LAST-ACK (ack_len > 0 but not FIN ACK) advances SND.UNA
@@ -9861,9 +9976,7 @@ mod test {
 
         // Simulate interface IP change - remove the socket's source IP
         // and add a different one.
-        let mut new_addrs = heapless::Vec::<IpCidr, IFACE_MAX_ADDR_COUNT>::new();
-        new_addrs.push(IpCidr::new(OTHER_ADDR.into(), 24)).unwrap();
-        s.cx.set_ip_addrs(new_addrs);
+        s.cx.set_ip_addrs(vec![IpCidr::new(OTHER_ADDR.into(), 24)]);
 
         // The socket's source IP is no longer on the interface.
         // When dispatch() runs, it should detect this and reset the socket

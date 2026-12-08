@@ -1,3 +1,4 @@
+use alloc::vec;
 use core::cmp::min;
 #[cfg(feature = "async")]
 use core::task::Waker;
@@ -118,6 +119,8 @@ pub struct Socket<'a> {
     endpoint: IpListenEndpoint,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
+    /// Xray patch: the packets and payload bytes each buffer may grow to.
+    buffer_limits: (usize, usize),
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
     #[cfg(feature = "async")]
@@ -133,12 +136,20 @@ impl<'a> Socket<'a> {
             endpoint: IpListenEndpoint::default(),
             rx_buffer,
             tx_buffer,
+            buffer_limits: (0, 0),
             hop_limit: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
+    }
+
+    /// Xray patch: a buffer that cannot take a datagram (sent, or received
+    /// in [`Self::process`]) doubles, up to `packets` and `payload` bytes,
+    /// instead of refusing or dropping it. Growing never shrinks.
+    pub fn set_buffer_limits(&mut self, packets: usize, payload: usize) {
+        self.buffer_limits = (packets, payload);
     }
 
     /// Register a waker for receive operations.
@@ -316,6 +327,7 @@ impl<'a> Socket<'a> {
             return Err(SendError::Unaddressable);
         }
 
+        make_room(&mut self.tx_buffer, size, self.buffer_limits);
         let payload_buf = self
             .tx_buffer
             .enqueue(size, meta)
@@ -519,6 +531,7 @@ impl<'a> Socket<'a> {
             meta,
         };
 
+        make_room(&mut self.rx_buffer, size, self.buffer_limits);
         match self.rx_buffer.enqueue(size, metadata) {
             Ok(buf) => buf.copy_from_slice(payload),
             Err(_) => net_trace!(
@@ -596,6 +609,29 @@ impl<'a> Socket<'a> {
             PollAt::Ingress
         } else {
             PollAt::Now
+        }
+    }
+}
+
+/// Xray patch: doubles what `buffer` is short of, its slots or its bytes,
+/// within `(packets, payload)`, until it can take a datagram of `size` bytes
+/// or what it lacks is at its limit.
+fn make_room(buffer: &mut PacketBuffer<'_>, size: usize, (packets, payload): (usize, usize)) {
+    loop {
+        let (short_slots, short_bytes) = buffer.shortage(size);
+        let (count, bytes) = (buffer.packet_capacity(), buffer.payload_capacity());
+        if !short_slots && !short_bytes
+            || short_slots && count >= packets
+            || short_bytes && bytes >= payload
+        {
+            return;
+        }
+        if short_slots {
+            let count = (count * 2).max(1).min(packets);
+            buffer.grow_metadata(vec![PacketMetadata::EMPTY; count]);
+        }
+        if short_bytes {
+            buffer.grow_payload(vec![0; (bytes * 2).max(1).min(payload)]);
         }
     }
 }

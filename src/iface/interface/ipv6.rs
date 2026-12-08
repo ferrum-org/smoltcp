@@ -645,7 +645,7 @@ impl Interface {
         self.update_ip_addrs(|addresses| {
             for address in required_addresses {
                 if !addresses.contains(&IpCidr::Ipv6(address)) {
-                    let _ = addresses.push(IpCidr::Ipv6(address));
+                    addresses.push(IpCidr::Ipv6(address));
                 }
             }
             addresses.retain(|address| {

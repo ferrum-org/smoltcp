@@ -78,7 +78,10 @@ impl Controller for Cubic {
     }
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
-        let segment = len.min(self.mss);
+        // xray patch: grow by every acknowledged byte (RFC 9438 counts acked
+        // segments, Linux and gVisor too); one MSS per ACK starved the window
+        // when a peer acknowledges a whole burst at once.
+        let segment = len;
 
         self.absorb_idle(now);
 
@@ -104,10 +107,13 @@ impl Controller for Cubic {
             self.w_est = self.cwnd as f64;
             return;
         } else if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by 1 MSS per ACK.
+            // Slow start: increase `cwnd` by the bytes acknowledged, up to
+            // ssthresh (xray patch, like Linux and gVisor: a stretch ACK
+            // after an RTO must not jump past it).
             self.cwnd = self
                 .cwnd
                 .saturating_add(segment)
+                .min(self.ssthresh)
                 .min(self.rwnd)
                 .max(self.mss);
             return;
@@ -480,13 +486,13 @@ mod test {
         assert_eq!(cubic.recovery_start, None);
         assert_eq!(cubic.w_max, w_max_before_rto);
 
-        // slow start grows by at most the MSS per ack
+        // xray patch: slow start grows by every acknowledged byte
         let initial_cwnd = cubic.window();
-        for i in 0..10 {
+        for i in 0..5 {
             let initial_cwnd = cubic.window();
             let now = Instant::from_millis(i);
             ack(&mut cubic, MSS * 2, now);
-            assert_eq!(cubic.window(), initial_cwnd + MSS);
+            assert_eq!(cubic.window(), initial_cwnd + MSS * 2);
         }
         assert_eq!(cubic.window(), initial_cwnd + MSS * 10);
 
@@ -506,6 +512,19 @@ mod test {
         ack(&mut cubic, MSS, Instant::from_millis(30));
         assert_eq!(cubic.window(), initial_cwnd + MSS);
         assert_eq!(cubic.ssthresh, initial_cwnd + MSS);
+    }
+
+    #[test]
+    fn a_stretch_ack_after_an_rto_stops_slow_start_at_ssthresh() {
+        let mut cubic = Cubic::new();
+        cubic.set_mss(MSS);
+        cubic.cwnd = MSS * 32;
+        cubic.on_rto(Instant::from_millis(0), MSS * 32);
+        assert_eq!(cubic.window(), MSS);
+
+        // One ACK covers the whole resent flight (32 segments).
+        ack(&mut cubic, MSS * 32, Instant::from_millis(1));
+        assert_eq!(cubic.window(), cubic.ssthresh);
     }
 
     #[test]
@@ -535,10 +554,9 @@ mod test {
             time += 1;
             let initial_cwnd = cubic.window();
             ack(&mut cubic, MSS, Instant::from_millis(time));
-            assert_eq!(cubic.window(), initial_cwnd + MSS);
+            assert_eq!(cubic.window(), (initial_cwnd + MSS).min(cubic.ssthresh));
         }
-        assert!(cubic.window() >= cubic.ssthresh);
-        assert!(cubic.window() < cubic.ssthresh + MSS);
+        assert_eq!(cubic.window(), cubic.ssthresh);
 
         // ca: first CA ACK starts a fresh epoch with W_max = cwnd and K = 0.
         time += 1;

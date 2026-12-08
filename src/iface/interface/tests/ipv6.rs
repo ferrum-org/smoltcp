@@ -897,7 +897,7 @@ fn test_router_advertisement(#[case] medium: Medium) {
     // Set up interface with link local address
     let mut iface = Interface::new(config, &mut device, Instant::ZERO);
     iface.update_ip_addrs(|ip_addrs| {
-        ip_addrs.push(IpCidr::Ipv6(local_ip_addr)).unwrap();
+        ip_addrs.push(IpCidr::Ipv6(local_ip_addr));
     });
 
     let mut sockets = SocketSet::new(vec![]);
@@ -1099,16 +1099,10 @@ fn test_router_advertisement(#[case] medium: Medium) {
 #[cfg(feature = "medium-ieee802154")]
 fn test_solicited_node_addrs(#[case] medium: Medium) {
     let (mut iface, _, _) = setup(medium);
-    let mut new_addrs = heapless::Vec::<IpCidr, IFACE_MAX_ADDR_COUNT>::new();
-    new_addrs
-        .push(IpCidr::new(IpAddress::v6(0xfe80, 0, 0, 0, 1, 2, 0, 2), 64))
-        .unwrap();
-    new_addrs
-        .push(IpCidr::new(
-            IpAddress::v6(0xfe80, 0, 0, 0, 3, 4, 0, 0xffff),
-            64,
-        ))
-        .unwrap();
+    let mut new_addrs = vec![
+        IpCidr::new(IpAddress::v6(0xfe80, 0, 0, 0, 1, 2, 0, 2), 64),
+        IpCidr::new(IpAddress::v6(0xfe80, 0, 0, 0, 3, 4, 0, 0xffff), 64),
+    ];
     iface.update_ip_addrs(|addrs| {
         new_addrs.extend(addrs.to_vec());
         *addrs = new_addrs;
@@ -1227,17 +1221,13 @@ fn get_source_address() {
         addrs.clear();
 
         addrs
-            .push(IpCidr::Ipv6(Ipv6Cidr::new(OWN_LINK_LOCAL_ADDR, 64)))
-            .unwrap();
+            .push(IpCidr::Ipv6(Ipv6Cidr::new(OWN_LINK_LOCAL_ADDR, 64)));
         addrs
-            .push(IpCidr::Ipv6(Ipv6Cidr::new(OWN_UNIQUE_LOCAL_ADDR1, 64)))
-            .unwrap();
+            .push(IpCidr::Ipv6(Ipv6Cidr::new(OWN_UNIQUE_LOCAL_ADDR1, 64)));
         addrs
-            .push(IpCidr::Ipv6(Ipv6Cidr::new(OWN_UNIQUE_LOCAL_ADDR2, 64)))
-            .unwrap();
+            .push(IpCidr::Ipv6(Ipv6Cidr::new(OWN_UNIQUE_LOCAL_ADDR2, 64)));
         addrs
-            .push(IpCidr::Ipv6(Ipv6Cidr::new(OWN_GLOBAL_UNICAST_ADDR1, 64)))
-            .unwrap();
+            .push(IpCidr::Ipv6(Ipv6Cidr::new(OWN_GLOBAL_UNICAST_ADDR1, 64)));
     });
 
     // List of addresses we test:
@@ -1340,8 +1330,7 @@ fn get_source_address_only_link_local() {
     const OWN_LINK_LOCAL_ADDR: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     iface.update_ip_addrs(|ips| {
         ips.clear();
-        ips.push(IpCidr::Ipv6(Ipv6Cidr::new(OWN_LINK_LOCAL_ADDR, 64)))
-            .unwrap();
+        ips.push(IpCidr::Ipv6(Ipv6Cidr::new(OWN_LINK_LOCAL_ADDR, 64)));
     });
 
     // List of addresses we test:
@@ -1840,22 +1829,22 @@ fn test_solicited_node_multicast_autojoin(#[case] medium: Medium) {
 
     iface.update_ip_addrs(|ip_addrs| {
         ip_addrs.clear();
-        ip_addrs.push(IpCidr::new(addr1.into(), 64)).unwrap();
+        ip_addrs.push(IpCidr::new(addr1.into(), 64));
     });
     assert!(iface.has_multicast_group(addr1.solicited_node()));
     assert!(!iface.has_multicast_group(addr2.solicited_node()));
 
     iface.update_ip_addrs(|ip_addrs| {
         ip_addrs.clear();
-        ip_addrs.push(IpCidr::new(addr2.into(), 64)).unwrap();
+        ip_addrs.push(IpCidr::new(addr2.into(), 64));
     });
     assert!(!iface.has_multicast_group(addr1.solicited_node()));
     assert!(iface.has_multicast_group(addr2.solicited_node()));
 
     iface.update_ip_addrs(|ip_addrs| {
         ip_addrs.clear();
-        ip_addrs.push(IpCidr::new(addr1.into(), 64)).unwrap();
-        ip_addrs.push(IpCidr::new(addr2.into(), 64)).unwrap();
+        ip_addrs.push(IpCidr::new(addr1.into(), 64));
+        ip_addrs.push(IpCidr::new(addr2.into(), 64));
     });
     assert!(iface.has_multicast_group(addr1.solicited_node()));
     assert!(iface.has_multicast_group(addr2.solicited_node()));
