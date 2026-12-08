@@ -118,6 +118,9 @@ pub struct Socket<'a> {
     endpoint: IpListenEndpoint,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
+    /// The packets and payload octets each buffer may grow to.
+    #[cfg(feature = "alloc")]
+    buffer_limits: Option<(usize, usize)>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
     #[cfg(feature = "async")]
@@ -133,12 +136,23 @@ impl<'a> Socket<'a> {
             endpoint: IpListenEndpoint::default(),
             rx_buffer,
             tx_buffer,
+            #[cfg(feature = "alloc")]
+            buffer_limits: None,
             hop_limit: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
+    }
+
+    /// Let each buffer grow up to `max_packets` packets and `max_payload`
+    /// payload octets. A buffer that cannot take a datagram, sent or received,
+    /// doubles the storage it lacks, up to these limits, instead of refusing
+    /// or dropping it. Buffers never shrink.
+    #[cfg(feature = "alloc")]
+    pub fn set_buffer_limits(&mut self, max_packets: usize, max_payload: usize) {
+        self.buffer_limits = Some((max_packets, max_payload));
     }
 
     /// Register a waker for receive operations.
@@ -316,6 +330,8 @@ impl<'a> Socket<'a> {
             return Err(SendError::Unaddressable);
         }
 
+        #[cfg(feature = "alloc")]
+        grow_for(&mut self.tx_buffer, size, self.buffer_limits);
         let payload_buf = self
             .tx_buffer
             .enqueue(size, meta)
@@ -355,6 +371,8 @@ impl<'a> Socket<'a> {
             return Err(SendError::Unaddressable);
         }
 
+        #[cfg(feature = "alloc")]
+        grow_for(&mut self.tx_buffer, max_size, self.buffer_limits);
         let size = self
             .tx_buffer
             .enqueue_with_infallible(max_size, meta, f)
@@ -519,6 +537,8 @@ impl<'a> Socket<'a> {
             meta,
         };
 
+        #[cfg(feature = "alloc")]
+        grow_for(&mut self.rx_buffer, size, self.buffer_limits);
         match self.rx_buffer.enqueue(size, metadata) {
             Ok(buf) => buf.copy_from_slice(payload),
             Err(_) => net_trace!(
@@ -597,6 +617,13 @@ impl<'a> Socket<'a> {
         } else {
             PollAt::Now
         }
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn grow_for(buffer: &mut PacketBuffer<'_>, size: usize, limits: Option<(usize, usize)>) {
+    if let Some((max_packets, max_payload)) = limits {
+        buffer.grow_for(size, max_packets, max_payload);
     }
 }
 
@@ -821,6 +848,62 @@ mod test {
             Ok(())
         );
         assert!(socket.can_send());
+    }
+
+    #[test]
+    fn test_send_grows_the_buffer_up_to_its_limits() {
+        let mut socket = socket(buffer(0), buffer(1));
+        assert_eq!(socket.bind(LOCAL_PORT), Ok(()));
+        socket.set_buffer_limits(4, 64);
+        for _ in 0..4 {
+            assert_eq!(socket.send_slice(&[0; 16], REMOTE_END), Ok(()));
+        }
+        assert_eq!(
+            socket.send_slice(&[0; 16], REMOTE_END),
+            Err(SendError::BufferFull)
+        );
+        assert_eq!(
+            (
+                socket.packet_send_capacity(),
+                socket.payload_send_capacity()
+            ),
+            (4, 64)
+        );
+    }
+
+    #[rstest]
+    #[case::ip(Medium::Ip)]
+    #[cfg(feature = "medium-ip")]
+    #[case::ethernet(Medium::Ethernet)]
+    #[cfg(feature = "medium-ethernet")]
+    #[case::ieee802154(Medium::Ieee802154)]
+    #[cfg(feature = "medium-ieee802154")]
+    fn test_recv_process_grows_the_buffer_up_to_its_limits(#[case] medium: Medium) {
+        let (mut iface, _, _) = setup(medium);
+        let cx = iface.context();
+        let mut socket = socket(buffer(1), buffer(0));
+        assert_eq!(socket.bind(LOCAL_PORT), Ok(()));
+        socket.set_buffer_limits(4, 24);
+        for _ in 0..5 {
+            socket.process(
+                cx,
+                PacketMeta::default(),
+                &REMOTE_IP_REPR,
+                &REMOTE_UDP_REPR,
+                PAYLOAD,
+            );
+        }
+        assert_eq!(
+            (
+                socket.packet_recv_capacity(),
+                socket.payload_recv_capacity()
+            ),
+            (4, 24)
+        );
+        for _ in 0..4 {
+            assert_eq!(socket.recv().unwrap().0, PAYLOAD);
+        }
+        assert_eq!(socket.recv(), Err(RecvError::Exhausted));
     }
 
     #[rstest]
