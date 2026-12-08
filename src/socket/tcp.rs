@@ -2362,6 +2362,9 @@ impl<'a> Socket<'a> {
             return None;
         }
 
+        if self.rx_buffer.is_empty() && self.assembler.is_empty() {
+            self.rx_buffer.clear();
+        }
         let assembler_was_empty = self.assembler.is_empty();
 
         // Try adding payload octets to the assembler.
@@ -4929,6 +4932,40 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    #[test]
+    fn test_established_emptied_rx_buffer_restarts_at_its_front() {
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[1; 40],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.recv(|data| (data.len(), data.len())), Ok(40));
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 40),
+                window_len: 64,
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 40,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[2; 40],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.recv(|data| (data.len(), data.to_vec())), Ok(vec![2; 40]));
     }
 
     #[test]
