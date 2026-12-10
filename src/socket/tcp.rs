@@ -2575,6 +2575,10 @@ impl<'a> Socket<'a> {
             can_send = false;
         }
 
+        if data_in_flight && self.cwnd_remaining() < capped_send_seq.min(effective_mss) {
+            can_send = false;
+        }
+
         // Can we actually send the FIN? We can send it if:
         // 1. We have unsent data that fits in the remote window.
         // 2. We have no unsent data.
@@ -6821,6 +6825,33 @@ mod test {
             payload: &data[..1024],
             ..RECV_TEMPL
         }));
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-reno")]
+    fn test_congestion_window_short_of_a_segment_sends_nothing() {
+        let mut s = socket_established_with_buffer_sizes(8192, 64);
+        s.set_congestion_control(CongestionControl::Reno);
+        s.set_nagle_enabled(false);
+        s.remote_win_len = 65535;
+        s.remote_mss = 1000;
+
+        let data = [b'x'; 8192];
+        s.send_slice(&data[..]).unwrap();
+
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &data[..1000],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 1000,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &data[..1000],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 0);
     }
 
     #[test]

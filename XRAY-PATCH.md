@@ -40,3 +40,4 @@ and memory measurements against Go peers are in ferrum (`lossy_goodput`,
 | tcp: expose the smoothed RTT | `smoothed_rtt` | |
 | udp: let the buffers grow up to a limit | `set_buffer_limits` | yes |
 | tcp: restart the RTO only on a recovery's first partial ACK (RFC 6582 Impatient) | many losses without SACK | |
+| tcp: no segment shorter than the MSS because of the congestion window | packet-limited queues | |
